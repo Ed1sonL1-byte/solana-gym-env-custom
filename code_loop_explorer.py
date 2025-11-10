@@ -52,13 +52,25 @@ class CodeLoopExplorer:
         # Generate unique run ID
         self.run_id = f"code_loop_{datetime.now().strftime('%y-%m-%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
         
-        # Initialize LangChain ChatOpenAI for OpenRouter
-        self.llm = ChatOpenAI(
-            base_url="https://openrouter.ai/api/v1",
-            model=model_name,
-            api_key=os.getenv("OPENROUTER_API_KEY"),
-            temperature=0.7,
-        )
+        # Initialize LangChain ChatOpenAI for OpenRouter or local Ollama
+        if model_name.startswith("ollama/"):
+            # Use local Ollama
+            actual_model = model_name.replace("ollama/", "")
+            self.llm = ChatOpenAI(
+                base_url="http://localhost:11434/v1",
+                model=actual_model,
+                api_key="ollama",  # Ollama doesn't need a real API key
+                temperature=0.7,
+                max_tokens=2048,  # Increase max output tokens
+            )
+        else:
+            # Use OpenRouter
+            self.llm = ChatOpenAI(
+                base_url="https://openrouter.ai/api/v1",
+                model=model_name,
+                api_key=os.getenv("OPENROUTER_API_KEY"),
+                temperature=0.7,
+            )
         
         # Initialize skill manager
         self.skill_manager = TypeScriptSkillManager(
@@ -163,7 +175,7 @@ class CodeLoopExplorer:
         observation = await env._get_observation()
         obs_dict = observation[0][1] if observation else {}
         agent_pubkey = str(env.agent_keypair.pubkey())
-        
+
         # Use custom prompt if environment config is loaded
         if self.env_config and 'system_prompt_template' in self.env_config:
             with open(self.env_config['system_prompt_template'], 'r') as f:
@@ -175,7 +187,17 @@ class CodeLoopExplorer:
                     max_messages=self.max_messages
                 )
                 return system_prompt
-    
+
+        # Default to basic system prompt
+        with open('voyager/prompts/basic_system_prompt.txt', 'r') as f:
+            system_prompt = f.read().format(
+                agent_pubkey=agent_pubkey,
+                sol_balance=obs_dict.get('sol_balance', 0),
+                block_height=obs_dict.get('block_height', 0),
+                total_reward=env.total_reward,
+                max_messages=self.max_messages
+            )
+
         return system_prompt
     
     async def run_exploration_loop(self, env: SurfpoolEnv):
@@ -236,12 +258,13 @@ Remember to use ```typescript code blocks for your transaction code.
                     
                     # Execute the code
                     logging.info(f"🚀 Executing TypeScript code...")
+                    timeout = self.env_config.get("timeout", 30000) if self.env_config else 30000
                     result = self.skill_manager.run_code_loop_code(
                         skill_code,
                         str(env.agent_keypair.pubkey()),
                         blockhash,
                         self.code_file,
-                        self.env_config.get("timeout", 30000)
+                        timeout
                     )
                     logging.info(f"📦 Execution result: success={result.get('success', False)}, has_tx={bool(result.get('serialized_tx'))}")
 
@@ -337,10 +360,13 @@ Remember to use ```typescript code blocks for your transaction code.
                     self.messages.append(
                         HumanMessage(content="Please provide TypeScript code in ```typescript blocks to create Solana transactions. We could not find any code blocks in your response.")
                     )
-                
+                    # Initialize variables for metrics
+                    reward = 0
+                    instructions_discovered = {}
+
                 # Update cumulative metrics
                 self.metrics['cumulative_rewards'].append(env.total_reward)
-                
+
                 # Build message metrics
                 message_metrics = {
                     'index': self.message_count,
@@ -348,7 +374,7 @@ Remember to use ```typescript code blocks for your transaction code.
                     'duration': (datetime.now() - message_start_time).total_seconds(),
                     'reward': reward if 'reward' in locals() else 0,
                     'total_reward': env.total_reward,
-                    'instructions_discovered': instructions_discovered
+                    'instructions_discovered': instructions_discovered if 'instructions_discovered' in locals() else {}
                 }
                 
                 self.metrics['messages'].append(message_metrics)
